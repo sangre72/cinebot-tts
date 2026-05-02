@@ -2,16 +2,21 @@
 
 시작: conda run -n cosyvoice uvicorn cosy_server:app --host 0.0.0.0 --port 15002
 
-모델 1회 로딩 후 요청마다 재로딩 없음.
-MPS 부분 활성: LLM+Flow → MPS, HiFiGAN → CPU (NaN 방지).
-ref_text 없으면 Whisper 전사 후 응답에 포함 (CineBot이 DB write-back).
+- 모델 lazy 로딩: 첫 /infer 요청 시 로드 (서버 시작 시 즉시 로드 안 함)
+- 아이들 타임아웃: 마지막 요청 후 IDLE_TIMEOUT_SEC(기본 180초) 경과 시 자동 언로드
+  환경변수 COSY_IDLE_TIMEOUT 으로 오버라이드
+- MPS 부분 활성: PYTORCH_ENABLE_MPS_FALLBACK=1 (HiFiGAN CPU fallback, 나머지 MPS)
+- ref_text 없으면 Whisper 전사 후 transcribed_ref_text 반환 (CineBot DB write-back)
 """
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import os
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -32,54 +37,103 @@ _MODEL_DIR = _COSY_DIR / "pretrained_models" / "CosyVoice2-0.5B"
 _CACHE_DIR = _THIS_DIR / "cache" / "cosy"
 _CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-# ── 경로 주입 ──────────────────────────────────────────────────────────────────
 sys.path.insert(0, str(_COSY_DIR))
 sys.path.insert(0, str(_COSY_DIR / "third_party" / "Matcha-TTS"))
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-# ── MPS 부분 활성화 ────────────────────────────────────────────────────────────
-# HiFiGAN 디코더 일부 연산이 MPS에서 NaN 생성 → 비보컬 부분(LLM/Flow)만 MPS 사용.
-# AutoModel 내부에서 HiFiGAN을 별도 device="cpu"로 로드하는 패치를 적용.
-_ORIG_MPS_AVAILABLE = torch.backends.mps.is_available()
+# ── 아이들 타임아웃 ────────────────────────────────────────────────────────────
+_IDLE_TIMEOUT_SEC = int(os.environ.get("COSY_IDLE_TIMEOUT", "180"))
+_IDLE_CHECK_INTERVAL = 15
+
+# ── 모델 상태 ─────────────────────────────────────────────────────────────────
+_model = None
+_whisper_model = None
+_state_lock = threading.RLock()
+_last_used_at: float = 0.0
+_active_requests: int = 0          # 진행 중인 추론 수 (언로드 가드)
+_idle_thread_started = False
 
 app = FastAPI(title="CosyVoice2 TTS Daemon")
 
-_model = None
-_model_lock = asyncio.Lock()
-_whisper_model = None
+
+# ── 모델 관리 ─────────────────────────────────────────────────────────────────
+
+def _touch():
+    global _last_used_at, _idle_thread_started
+    with _state_lock:
+        _last_used_at = time.time()
+        if not _idle_thread_started:
+            _idle_thread_started = True
+            t = threading.Thread(target=_idle_watcher, name="cosy-idle", daemon=True)
+            t.start()
+
+
+def _idle_watcher():
+    while True:
+        try:
+            time.sleep(_IDLE_CHECK_INTERVAL)
+            with _state_lock:
+                if _active_requests > 0:
+                    continue
+                if _model is None and _whisper_model is None:
+                    continue
+                idle_for = time.time() - _last_used_at
+                if idle_for < _IDLE_TIMEOUT_SEC:
+                    continue
+            logger.info(f"[CosyVoice2] idle {idle_for:.0f}s > {_IDLE_TIMEOUT_SEC}s — 모델 언로드")
+            _unload_models()
+        except Exception as e:
+            logger.warning(f"[CosyVoice2] idle watcher 예외: {e}")
+
+
+def _unload_models():
+    global _model, _whisper_model
+    with _state_lock:
+        if _model is not None:
+            logger.info("[CosyVoice2] 모델 언로드")
+            _model = None
+        if _whisper_model is not None:
+            logger.info("[CosyVoice2] Whisper 언로드")
+            _whisper_model = None
+    gc.collect()
+    try:
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
 
 
 def _load_cosyvoice():
     global _model
-    if _model is not None:
-        return _model
+    with _state_lock:
+        if _model is not None:
+            return _model
     logger.info(f"CosyVoice2 모델 로딩: {_MODEL_DIR}")
     from cosyvoice.cli.cosyvoice import AutoModel
-    # MPS에서 HiFiGAN NaN 문제: 전체 MPS 비활성 대신 FALLBACK 환경변수로 우회
-    # PYTORCH_ENABLE_MPS_FALLBACK=1 → MPS 미지원 연산 자동 CPU fallback
-    _model = AutoModel(model_dir=str(_MODEL_DIR))
+    m = AutoModel(model_dir=str(_MODEL_DIR))
+    with _state_lock:
+        _model = m
     logger.info("CosyVoice2 모델 로딩 완료")
-    return _model
+    return m
 
 
 def _load_whisper():
     global _whisper_model
-    if _whisper_model is not None:
-        return _whisper_model
+    with _state_lock:
+        if _whisper_model is not None:
+            return _whisper_model
     import whisper
     logger.info("Whisper base 모델 로딩")
-    _whisper_model = whisper.load_model("base")
+    w = whisper.load_model("base")
+    with _state_lock:
+        _whisper_model = w
     logger.info("Whisper 로딩 완료")
-    return _whisper_model
+    return w
 
 
-@app.on_event("startup")
-async def _startup():
-    loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, _load_cosyvoice)
-
+# ── API ───────────────────────────────────────────────────────────────────────
 
 class InferRequest(BaseModel):
     text: str
@@ -91,28 +145,37 @@ class InferRequest(BaseModel):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model_loaded": _model is not None}
+    with _state_lock:
+        loaded = _model is not None
+        idle_for = round(time.time() - _last_used_at, 0) if _last_used_at else None
+    return {
+        "status": "ok",
+        "model_loaded": loaded,
+        "idle_timeout_sec": _IDLE_TIMEOUT_SEC,
+        "idle_for_sec": idle_for,
+        "active_requests": _active_requests,
+    }
 
 
 @app.post("/infer")
 async def infer(req: InferRequest):
-    global _model
+    global _active_requests
+
     ref_audio = Path(req.ref_audio_path)
     if not ref_audio.exists():
         return JSONResponse({"success": False, "error": f"레퍼런스 오디오 없음: {req.ref_audio_path}"}, status_code=400)
 
     out_path = req.output_path or str(_CACHE_DIR / f"cosy_{uuid.uuid4().hex[:8]}.wav")
+    _touch()
 
-    async with _model_lock:
-        if _model is None:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, _load_cosyvoice)
+    with _state_lock:
+        _active_requests += 1
 
-    import time
     start = time.time()
 
     def _run():
         model = _load_cosyvoice()
+        _touch()
 
         ref_text = req.ref_text.strip()
         transcribed_text = None
@@ -145,11 +208,15 @@ async def infer(req: InferRequest):
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, _run)
         result["processing_time"] = round(time.time() - start, 1)
+        _touch()
         logger.info(f"[CosyVoice2] 완료: {out_path} ({result['duration']}초, {result['processing_time']}s)")
         return result
     except Exception as e:
         logger.error(f"[CosyVoice2] 오류: {e}", exc_info=True)
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+    finally:
+        with _state_lock:
+            _active_requests -= 1
 
 
 @app.post("/transcribe")
@@ -159,14 +226,23 @@ async def transcribe(body: dict):
     if not ref_audio or not Path(ref_audio).exists():
         return JSONResponse({"success": False, "error": "오디오 없음"}, status_code=400)
 
+    _touch()
+
     def _run():
         w = _load_whisper()
-        result = w.transcribe(ref_audio, language="ko")
-        return result["text"]
+        return w.transcribe(ref_audio, language="ko")["text"]
 
     loop = asyncio.get_event_loop()
     text = await loop.run_in_executor(None, _run)
+    _touch()
     return {"success": True, "text": text}
+
+
+@app.post("/unload")
+async def unload():
+    """수동 언로드 (필요 시 즉시 메모리 해제)."""
+    _unload_models()
+    return {"success": True, "message": "모델 언로드 완료"}
 
 
 if __name__ == "__main__":
